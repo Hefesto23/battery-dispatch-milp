@@ -4,5 +4,5 @@ __pycache__/
 .pytest_cache/
 .ruff_cache/
 
-# Dados fornecidos pela Aurora: ficam só na sua máquina
-data/*.xlsx
+# Exploração descartável
+scratch/

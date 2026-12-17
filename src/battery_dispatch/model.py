@@ -1,4 +1,4 @@
-"""Dispatch optimisation over one window (linear programme).
+"""Dispatch optimisation over one window (mixed-integer linear programme).
 
 The battery trades in two markets at the same time:
 
@@ -12,13 +12,23 @@ at the grid connection, energy in MWh:
 * ``c1[t]``, ``d1[t]``: Market 1 charge and discharge, one per half-hour
 * ``c2[k]``, ``d2[k]``: Market 2 charge and discharge, one per hour
 * ``s[t]``: energy stored at the end of each half-hour
+* ``u[t]``: binary, 1 if the battery may charge in half-hour ``t`` and 0 if it may discharge
 
 The total power in half-hour ``t`` is ``c1[t] + c2[hour(t)]`` (charge) and
 ``d1[t] + d2[hour(t)]`` (discharge). That total, not each market, is what the battery
 limits apply to: the two markets share one 2 MW connection.
 
-Known limitation (fixed in the next step): nothing yet stops the plan from charging and
-discharging in the same half-hour.
+Why the binary: a battery cannot charge and discharge at the same time. Without ``u`` the
+optimiser finds two tricks that look profitable on paper but are physically impossible:
+
+* buy in one market and sell in the other in the same half-hour, earning the price
+  difference without storing any energy;
+* at a negative price with a full battery, import and export at once so that the round-trip
+  losses "burn" the energy, getting paid to throw energy away.
+
+The constraints ``charge <= max_charge * u`` and ``discharge <= max_discharge * (1 - u)``
+close both: when ``u = 1`` the discharge is forced to zero, and when ``u = 0`` the charge is.
+The connection limits are the tightest possible big-M values.
 """
 
 from __future__ import annotations
@@ -35,6 +45,7 @@ from battery_dispatch.params import BatteryParams
 HALF_HOUR = 0.5  # hours
 HOUR = 1.0  # hours
 _NOISE = 1e-9  # solver round-off below this is reported as zero
+_MIP_GAP = 1e-6  # accept a plan within 0.0001% of the proven optimum
 
 
 @dataclass(frozen=True)
@@ -72,6 +83,8 @@ def solve_dispatch(
     prices_m2: Sequence[float] | None,
     soc_start_mwh: float,
     params: BatteryParams,
+    *,
+    forbid_simultaneous: bool = True,
 ) -> Dispatch:
     """Maximise profit over one window, knowing every price in advance (perfect foresight).
 
@@ -81,6 +94,8 @@ def solve_dispatch(
             The window must start on the hour, so ``len(prices_m1) == 2 * len(prices_m2)``.
         soc_start_mwh: Energy stored at the start of the window.
         params: Battery specification.
+        forbid_simultaneous: Forbid charging and discharging in the same half-hour. Always
+            leave this on; it exists so the tests can show what goes wrong without it.
     """
     p1, p2, n = _prepare_prices(prices_m1, prices_m2)
     if not 0 <= soc_start_mwh <= params.capacity_mwh + _NOISE:
@@ -93,11 +108,11 @@ def solve_dispatch(
     price_m1 = np.zeros(n) if p1 is None else p1
     price_m2 = np.zeros(hours) if p2 is None else p2
 
-    # Variable layout: x = [c1 (n) | d1 (n) | c2 (hours) | d2 (hours) | s (n)]
+    # Variable layout: x = [c1 (n) | d1 (n) | c2 (hours) | d2 (hours) | s (n) | u (n)]
     c1, d1 = slice(0, n), slice(n, 2 * n)
     c2, d2 = slice(2 * n, 2 * n + hours), slice(2 * n + hours, 2 * n + 2 * hours)
     soc = slice(2 * n + 2 * hours, 3 * n + 2 * hours)
-    size = 3 * n + 2 * hours
+    size = 4 * n + 2 * hours
 
     # Objective (minimise): buying costs money, selling earns it. A Market 2 decision
     # trades one full hour of energy, a Market 1 decision half an hour.
@@ -107,6 +122,7 @@ def solve_dispatch(
             -price_m1 * HALF_HOUR,
             price_m2 * HOUR,
             -price_m2 * HOUR,
+            np.zeros(n),
             np.zeros(n),
         ]
     )
@@ -128,24 +144,36 @@ def solve_dispatch(
             -eta_c * HALF_HOUR * hour_of,
             HALF_HOUR / eta_d * hour_of,
             identity + previous,
+            no_half_hours,
         ],
         format="csr",
     )
     rhs = np.zeros(n)
     rhs[0] = soc_start_mwh  # the first row has no s[t-1]: it equals the starting energy
 
-    # The connection limit applies to the total of both markets in each half-hour.
+    # Connection limits on the total of both markets in each half-hour. With the binary:
+    #   charge_total    - max_charge * u <= 0
+    #   discharge_total + max_discharge * u <= max_discharge
+    # Without it these are plain limits: u has no coefficient and is fixed at zero.
+    if forbid_simultaneous:
+        charge_link, charge_cap = -params.max_charge_mw, 0.0
+        discharge_link, discharge_cap = params.max_discharge_mw, params.max_discharge_mw
+    else:
+        charge_link, charge_cap = 0.0, params.max_charge_mw
+        discharge_link, discharge_cap = 0.0, params.max_discharge_mw
     charge_total = sparse.hstack(
-        [identity, no_half_hours, hour_of, no_hours, no_half_hours], format="csr"
+        [identity, no_half_hours, hour_of, no_hours, no_half_hours, charge_link * identity],
+        format="csr",
     )
     discharge_total = sparse.hstack(
-        [no_half_hours, identity, no_hours, hour_of, no_half_hours], format="csr"
+        [no_half_hours, identity, no_hours, hour_of, no_half_hours, discharge_link * identity],
+        format="csr",
     )
 
     constraints = [
         LinearConstraint(balance, rhs, rhs),
-        LinearConstraint(charge_total, -np.inf, params.max_charge_mw),
-        LinearConstraint(discharge_total, -np.inf, params.max_discharge_mw),
+        LinearConstraint(charge_total, -np.inf, charge_cap),
+        LinearConstraint(discharge_total, -np.inf, discharge_cap),
     ]
 
     # A market that is not traded has its variables fixed at zero.
@@ -157,9 +185,20 @@ def solve_dispatch(
             np.full(hours, params.max_charge_mw if m2_on else 0.0),
             np.full(hours, params.max_discharge_mw if m2_on else 0.0),
             np.full(n, params.capacity_mwh),
+            np.full(n, 1.0 if forbid_simultaneous else 0.0),
         ]
     )
-    result = milp(c=cost, constraints=constraints, bounds=Bounds(np.zeros(size), upper))
+    integrality = np.zeros(size)
+    if forbid_simultaneous:
+        integrality[size - n :] = 1  # u is binary: integer between 0 and 1
+
+    result = milp(
+        c=cost,
+        constraints=constraints,
+        bounds=Bounds(np.zeros(size), upper),
+        integrality=integrality,
+        options={"mip_rel_gap": _MIP_GAP},
+    )
     if result.status != 0:
         raise SolverError(f"Optimiser did not find an optimal plan: {result.message}")
 

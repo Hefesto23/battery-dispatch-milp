@@ -71,13 +71,11 @@ def test_an_identical_second_market_adds_nothing(params):
 @pytest.mark.parametrize(
     ("price_m2", "expected_profit", "market_used"),
     [
-        (105.0, 0.95 * 105, "m2"),  # Market 2 pays more: sell the 0.95 MWh there
-        (95.0, 0.95 * 100, "m1"),  # Market 1 pays more
+        (150.0, 0.95 * 150, "m2"),  # Market 2 pays more: sell the 0.95 MWh there
+        (50.0, 0.95 * 100, "m1"),  # Market 1 pays more
     ],
 )
 def test_sells_in_the_market_that_pays_more(params, price_m2, expected_profit, market_used):
-    # Prices stay within 10% of each other on purpose: further apart, the plan could buy in
-    # one market and sell in the other in the same half-hour (blocked in the next step).
     result = solve_dispatch([100.0, 100.0], [price_m2], soc_start_mwh=1.0, params=params)
     assert result.profit_gbp == pytest.approx(expected_profit)
     used, unused = (
@@ -107,3 +105,56 @@ def test_rejects_inconsistent_inputs(params):
         solve_dispatch([1.0, float("nan")], None, soc_start_mwh=0.0, params=params)
     with pytest.raises(ValueError, match="soc_start_mwh"):
         solve_dispatch([1.0, 2.0], None, soc_start_mwh=5.0, params=params)
+
+
+def _overlap_mw(result):
+    """Largest power that is charging and discharging in the same half-hour."""
+    return float(np.minimum(result.charge_mw, result.discharge_mw).max())
+
+
+def test_cannot_buy_in_one_market_and_sell_in_the_other_at_once(params):
+    # Empty battery. Buy in Market 1 at 10 while selling in Market 2 at 100.
+    args = ([10.0, 10.0], [100.0])
+    free = solve_dispatch(*args, soc_start_mwh=0.0, params=params, forbid_simultaneous=False)
+    # Without the binary the plan "earns" money from an empty battery: it imports 2 MW in
+    # Market 1 and exports 1.805 MW in Market 2 at the same time, keeping the energy balanced.
+    assert free.profit_gbp == pytest.approx(100 * 2 * ROUND_TRIP - 10 * 2.0)
+    assert _overlap_mw(free) > 1.0
+    # With it, an empty battery cannot sell an hour of energy it does not have.
+    fixed = solve_dispatch(*args, soc_start_mwh=0.0, params=params)
+    assert fixed.profit_gbp == pytest.approx(0.0)
+    assert _overlap_mw(fixed) < 1e-6
+
+
+def test_negative_prices_do_not_pay_to_throw_energy_away(params):
+    # Full battery, price -50: importing earns money, but there is no room to store it.
+    prices = [-50.0, -50.0]
+    free = solve_dispatch(prices, None, soc_start_mwh=4.0, params=params, forbid_simultaneous=False)
+    # Without the binary: import 2 MW and export 1.805 MW at once. The round-trip losses
+    # destroy exactly the surplus energy, so the battery stays full and keeps being paid.
+    assert free.profit_gbp == pytest.approx(2 * 0.5 * 50 * (2.0 - 1.805))
+    assert _overlap_mw(free) > 1.0
+    # With it, the battery must really discharge first to make room, then charge: half the profit.
+    fixed = solve_dispatch(prices, None, soc_start_mwh=4.0, params=params)
+    assert fixed.profit_gbp == pytest.approx(0.5 * 50 * (2.0 - 1.805))
+    assert _overlap_mw(fixed) < 1e-6
+
+
+@pytest.mark.parametrize("seed", range(5))
+def test_never_charges_and_discharges_together(params, seed):
+    rng = np.random.default_rng(seed)
+    prices_m1 = rng.normal(50.0, 60.0, 48)  # includes negative prices
+    prices_m2 = rng.normal(50.0, 60.0, 24)
+    result = solve_dispatch(prices_m1, prices_m2, soc_start_mwh=2.0, params=params)
+    assert _overlap_mw(result) < 1e-6
+
+
+def test_the_binary_costs_nothing_when_it_is_not_needed(params):
+    # One market, positive prices: the 10% round-trip loss already rules out charging and
+    # discharging together, so the constraint changes nothing.
+    prices = np.random.default_rng(7).uniform(20.0, 150.0, 48)
+    with_binary = solve_market_1(prices, soc_start_mwh=0.0, params=params)
+    without = solve_dispatch(
+        prices, None, soc_start_mwh=0.0, params=params, forbid_simultaneous=False
+    )
+    assert with_binary.profit_gbp == pytest.approx(without.profit_gbp)

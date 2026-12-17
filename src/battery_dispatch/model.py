@@ -1,11 +1,29 @@
-"""Single-window dispatch optimisation (linear programme).
+"""Dispatch optimisation over one window (linear programme).
 
-Variables for ``n`` half-hours: charge ``c[t]`` and discharge ``d[t]`` in MW, and the
-energy stored at the end of each half-hour ``s[t]`` in MWh.
+The battery trades in two markets at the same time:
+
+* Market 1 settles every half-hour, so its power can change every half-hour.
+* Market 2 settles every hour, so its power is *one* commitment that holds for both
+  half-hours of the hour.
+
+Decision variables for a window of ``n`` half-hours (``h = n / 2`` hours). Power is in MW
+at the grid connection, energy in MWh:
+
+* ``c1[t]``, ``d1[t]``: Market 1 charge and discharge, one per half-hour
+* ``c2[k]``, ``d2[k]``: Market 2 charge and discharge, one per hour
+* ``s[t]``: energy stored at the end of each half-hour
+
+The total power in half-hour ``t`` is ``c1[t] + c2[hour(t)]`` (charge) and
+``d1[t] + d2[hour(t)]`` (discharge). That total, not each market, is what the battery
+limits apply to: the two markets share one 2 MW connection.
+
+Known limitation (fixed in the next step): nothing yet stops the plan from charging and
+discharging in the same half-hour.
 """
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 import numpy as np
@@ -15,61 +33,174 @@ from scipy.optimize import Bounds, LinearConstraint, milp
 from battery_dispatch.params import BatteryParams
 
 HALF_HOUR = 0.5  # hours
+HOUR = 1.0  # hours
+_NOISE = 1e-9  # solver round-off below this is reported as zero
 
 
 @dataclass(frozen=True)
 class Dispatch:
-    """Optimal decisions for one window, one entry per half-hour."""
+    """Optimal decisions for one window, one entry per half-hour.
+
+    ``charge_mw`` and ``discharge_mw`` are the totals at the grid connection (both markets
+    added up). The ``*_m1_mw`` and ``*_m2_mw`` arrays split them by market; the Market 2
+    arrays repeat the hourly commitment in both half-hours of the hour.
+    """
 
     charge_mw: np.ndarray
     discharge_mw: np.ndarray
     soc_mwh: np.ndarray  # energy stored at the end of each half-hour
     profit_gbp: float
+    charge_m1_mw: np.ndarray
+    discharge_m1_mw: np.ndarray
+    charge_m2_mw: np.ndarray
+    discharge_m2_mw: np.ndarray
 
 
 class SolverError(RuntimeError):
     """Raised when the optimiser does not return an optimal solution."""
 
 
-def solve_market_1(prices: np.ndarray, soc_start_mwh: float, params: BatteryParams) -> Dispatch:
+def solve_market_1(
+    prices: Sequence[float], soc_start_mwh: float, params: BatteryParams
+) -> Dispatch:
     """Maximise profit trading only in Market 1, knowing every price in advance."""
-    price = np.asarray(prices, dtype=float)
-    n = len(price)
+    return solve_dispatch(prices, None, soc_start_mwh, params)
+
+
+def solve_dispatch(
+    prices_m1: Sequence[float] | None,
+    prices_m2: Sequence[float] | None,
+    soc_start_mwh: float,
+    params: BatteryParams,
+) -> Dispatch:
+    """Maximise profit over one window, knowing every price in advance (perfect foresight).
+
+    Args:
+        prices_m1: Market 1 prices in GBP/MWh, one per half-hour, or ``None`` to skip it.
+        prices_m2: Market 2 prices in GBP/MWh, one per *hour*, or ``None`` to skip it.
+            The window must start on the hour, so ``len(prices_m1) == 2 * len(prices_m2)``.
+        soc_start_mwh: Energy stored at the start of the window.
+        params: Battery specification.
+    """
+    p1, p2, n = _prepare_prices(prices_m1, prices_m2)
+    if not 0 <= soc_start_mwh <= params.capacity_mwh + _NOISE:
+        raise ValueError(
+            f"soc_start_mwh must be in [0, {params.capacity_mwh}], got {soc_start_mwh}"
+        )
+
+    hours = (n + 1) // 2
     eta_c, eta_d = params.charge_efficiency, params.discharge_efficiency
+    price_m1 = np.zeros(n) if p1 is None else p1
+    price_m2 = np.zeros(hours) if p2 is None else p2
 
-    # Variable layout: x = [c (n) | d (n) | s (n)]
-    # Objective (minimise): buying costs money, selling earns it.
-    cost = np.concatenate([price * HALF_HOUR, -price * HALF_HOUR, np.zeros(n)])
+    # Variable layout: x = [c1 (n) | d1 (n) | c2 (hours) | d2 (hours) | s (n)]
+    c1, d1 = slice(0, n), slice(n, 2 * n)
+    c2, d2 = slice(2 * n, 2 * n + hours), slice(2 * n + hours, 2 * n + 2 * hours)
+    soc = slice(2 * n + 2 * hours, 3 * n + 2 * hours)
+    size = 3 * n + 2 * hours
 
-    # Energy balance, one row per half-hour:  s[t] - s[t-1] - eta_c*dt*c[t] + dt/eta_d*d[t] = 0
+    # Objective (minimise): buying costs money, selling earns it. A Market 2 decision
+    # trades one full hour of energy, a Market 1 decision half an hour.
+    cost = np.concatenate(
+        [
+            price_m1 * HALF_HOUR,
+            -price_m1 * HALF_HOUR,
+            price_m2 * HOUR,
+            -price_m2 * HOUR,
+            np.zeros(n),
+        ]
+    )
+
+    # hour_of[t, k] = 1 when half-hour t belongs to hour k: copies an hourly decision
+    # into both of its half-hours.
+    hour_of = sparse.csr_matrix((np.ones(n), (np.arange(n), np.arange(n) // 2)), shape=(n, hours))
     identity = sparse.identity(n, format="csr")
     previous = sparse.diags([-np.ones(n - 1)], [-1], shape=(n, n), format="csr")
+    no_half_hours = sparse.csr_matrix((n, n))
+    no_hours = sparse.csr_matrix((n, hours))
+
+    # Energy balance, one row per half-hour:
+    #   s[t] - s[t-1] - eta_c*dt*(charge total) + dt/eta_d*(discharge total) = 0
     balance = sparse.hstack(
-        [-eta_c * HALF_HOUR * identity, HALF_HOUR / eta_d * identity, identity + previous],
+        [
+            -eta_c * HALF_HOUR * identity,
+            HALF_HOUR / eta_d * identity,
+            -eta_c * HALF_HOUR * hour_of,
+            HALF_HOUR / eta_d * hour_of,
+            identity + previous,
+        ],
         format="csr",
     )
     rhs = np.zeros(n)
     rhs[0] = soc_start_mwh  # the first row has no s[t-1]: it equals the starting energy
 
+    # The connection limit applies to the total of both markets in each half-hour.
+    charge_total = sparse.hstack(
+        [identity, no_half_hours, hour_of, no_hours, no_half_hours], format="csr"
+    )
+    discharge_total = sparse.hstack(
+        [no_half_hours, identity, no_hours, hour_of, no_half_hours], format="csr"
+    )
+
+    constraints = [
+        LinearConstraint(balance, rhs, rhs),
+        LinearConstraint(charge_total, -np.inf, params.max_charge_mw),
+        LinearConstraint(discharge_total, -np.inf, params.max_discharge_mw),
+    ]
+
+    # A market that is not traded has its variables fixed at zero.
+    m1_on, m2_on = p1 is not None, p2 is not None
     upper = np.concatenate(
         [
-            np.full(n, params.max_charge_mw),
-            np.full(n, params.max_discharge_mw),
+            np.full(n, params.max_charge_mw if m1_on else 0.0),
+            np.full(n, params.max_discharge_mw if m1_on else 0.0),
+            np.full(hours, params.max_charge_mw if m2_on else 0.0),
+            np.full(hours, params.max_discharge_mw if m2_on else 0.0),
             np.full(n, params.capacity_mwh),
         ]
     )
-    result = milp(
-        c=cost,
-        constraints=LinearConstraint(balance, rhs, rhs),
-        bounds=Bounds(np.zeros(3 * n), upper),
-    )
+    result = milp(c=cost, constraints=constraints, bounds=Bounds(np.zeros(size), upper))
     if result.status != 0:
         raise SolverError(f"Optimiser did not find an optimal plan: {result.message}")
 
     x = result.x
+    charge_m1, discharge_m1 = _clean(x[c1]), _clean(x[d1])
+    charge_m2 = np.repeat(_clean(x[c2]), 2)[:n]
+    discharge_m2 = np.repeat(_clean(x[d2]), 2)[:n]
     return Dispatch(
-        charge_mw=x[:n],
-        discharge_mw=x[n : 2 * n],
-        soc_mwh=x[2 * n :],
+        charge_mw=charge_m1 + charge_m2,
+        discharge_mw=discharge_m1 + discharge_m2,
+        soc_mwh=np.clip(x[soc], 0.0, params.capacity_mwh),
         profit_gbp=float(-result.fun),
+        charge_m1_mw=charge_m1,
+        discharge_m1_mw=discharge_m1,
+        charge_m2_mw=charge_m2,
+        discharge_m2_mw=discharge_m2,
     )
+
+
+def _prepare_prices(
+    prices_m1: Sequence[float] | None, prices_m2: Sequence[float] | None
+) -> tuple[np.ndarray | None, np.ndarray | None, int]:
+    """Validate the price inputs and return them as arrays with the window length."""
+    if prices_m1 is None and prices_m2 is None:
+        raise ValueError("Give prices for at least one market")
+    p1 = None if prices_m1 is None else np.asarray(prices_m1, dtype=float)
+    p2 = None if prices_m2 is None else np.asarray(prices_m2, dtype=float)
+    if p1 is not None and p2 is not None and len(p1) != 2 * len(p2):
+        raise ValueError(
+            f"Market 1 has {len(p1)} prices but Market 2 has {len(p2)}; "
+            "expected exactly two half-hours per hour."
+        )
+    n = len(p1) if p1 is not None else 2 * len(p2)
+    if n == 0:
+        raise ValueError("The window is empty")
+    for prices in (p1, p2):
+        if prices is not None and not np.isfinite(prices).all():
+            raise ValueError("Prices must be finite numbers")
+    return p1, p2, n
+
+
+def _clean(power_mw: np.ndarray) -> np.ndarray:
+    """Replace solver round-off (tiny or slightly negative values) by exact zeros."""
+    return np.where(power_mw < _NOISE, 0.0, power_mw)

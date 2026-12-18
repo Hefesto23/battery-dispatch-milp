@@ -6,73 +6,57 @@ Research Modelling Software Engineer role.
 
 ## Summary
 
-The battery is dispatched with a mixed-integer linear programme (SciPy / HiGHS) in a rolling
-horizon: each day is optimised together with the next 24 hours of prices, only the first day is
-kept, and the state of charge is carried into the next window. The model covers both markets
-(Market 2 commitments last a full hour), the 5% loss on charge and on discharge, the 2 MW
-connection limit shared by the two markets, and a binary variable that forbids charging and
-discharging at the same time; an independent validator re-checks every plan. Over 2018–2020 the
-battery earns £210.9k (£70.3k a year, £65.3k after the fixed cost), mostly by buying in Market 1
-and selling in Market 2, and cycles 1,163 times a year, so the 5,000-cycle limit is reached after
-4.3 years; against a £500k capex the investment does not pay back within that life (payback 7.7
-years, undiscounted lifetime net value –£219k). The main simplifications are perfect foresight
-inside each 48-hour window, no value for the energy left in the battery at the end of a window, a
-price-taker battery, and degradation that is reported but not fed back into the dispatch. An
-optional wear cost (`--wear-cost`) makes the optimiser skip trades that are not worth the cycles
-they use: at about £11 per MWh the battery cycles 486 times a year, lasts the full 10 years and
-the lifetime net value turns positive (+£46k), at the cost of 15% of the revenue.
+The battery is dispatched with a mixed-integer linear programme (SciPy / HiGHS), one day at a
+time: each day is optimised with the next 24 hours of prices in view, and the energy left at
+midnight is carried into the next day. The model covers both markets (Market 2 commitments last a
+full hour), the 5% loss on charge and on discharge, one 2 MW connection shared by the two markets,
+and a binary variable that stops the battery charging and discharging at once; an independent
+validator re-checks every plan before any result is written. Revenue, cycles, lifetime and
+payback are then worked out from the plan. The headline finding is that pure profit-maximising
+dispatch wears the battery out in 4.3 years, before it pays back its capex, while an optional wear
+cost in the objective stretches its life to 10 years and makes it pay. The main simplifications
+are perfect foresight within each 48-hour window, a price-taker battery, and degradation that is
+reported but not fed back into the dispatch.
 
 ## Setup
 
-Python 3.12 or newer (the results were produced with Python 3.13).
+Python 3.12 or newer, on macOS, Linux or Windows (from [python.org](https://www.python.org) if
+the system one is older).
 
 ```bash
 git clone <repository-url>
 cd battery-dispatch
-python -m venv .venv
-source .venv/bin/activate          # Windows (Git Bash): source .venv/Scripts/activate
+python3 -m venv .venv              # Windows: py -m venv .venv
+source .venv/bin/activate          # Windows: .venv\Scripts\activate
 pip install -e ".[dev]"
 ```
 
-The two Aurora workbooks are in `data/` (`attachment_1.xlsx`: battery and cost parameters,
-`attachment_2.xlsx`: prices). To install the exact versions used for the results, run
-`pip install -r requirements-lock.txt` and then `pip install -e . --no-deps` instead.
+On Windows, `.venv\Scripts\activate` works in PowerShell and cmd. Commands are run from the
+repository folder, where the two Aurora workbooks are in `data/`. For the exact package versions
+used for the results, install with `pip install -r requirements-lock.txt` and then
+`pip install -e . --no-deps`.
 
 ## Run
 
 ```bash
-battery-dispatch                   # all three years, writes to results/
-python -m battery_dispatch --help  # the options below
+battery-dispatch                                       # 2018-2020, writes to results/ (~2½ min)
+battery-dispatch -s 2019-01-01 -e 2019-12-31 -o scratch/2019   # one year, another folder
+battery-dispatch --wear-cost 11 -o scratch/wear11      # with a wear cost
+battery-dispatch --help                                # all options
 ```
-
-It optimises one small problem per day (1,096 in total); the full run takes about 2½ minutes on a
-laptop (less with a wear cost, more with a longer lookahead).
 
 | Option | Default | Meaning |
 |---|---|---|
-| `--params` | `data/attachment_1.xlsx` | battery and cost parameters |
-| `--prices` | `data/attachment_2.xlsx` | the two price sheets |
-| `--start`, `--end` | first and last day | period to optimise, `YYYY-MM-DD`, both inclusive |
-| `--lookahead-hours` | 24 | future prices the optimiser sees beyond each day |
-| `--wear-cost` | 0 | £ per MWh taken out of the storage, charged in the optimisation |
-| `--output` | `results/` | folder for the result files |
-
-Examples:
-
-```bash
-battery-dispatch --start 2019-01-01 --end 2019-12-31 --output scratch/2019
-battery-dispatch --wear-cost 25 --output scratch/wear25
-```
+| `--params`, `--prices` | the workbooks in `data/` | input files |
+| `-s/--start`, `-e/--end` | all the data | period, `YYYY-MM-DD`, both days included |
+| `--lookahead-hours` | 24 | hours of prices seen beyond each day |
+| `--wear-cost` | 0 | £ per MWh taken out of the storage |
+| `-o/--output` | `results/` | folder for the result files |
 
 ## Results
 
-The committed files in `results/` come from the default run.
-
-| File | Contents |
-|---|---|
-| `dispatch.csv` | one row per half-hour: both prices, charge and discharge in each market, total charge and discharge, stored energy |
-| `yearly.csv` | revenue by market, fixed cost, net profit and cycles for each calendar year |
-| `summary.json` | the headline numbers below, plus the validation figures |
+`results/` holds the default run: `dispatch.csv` (the plan, one row per half-hour), `yearly.csv`
+(one row per year) and `summary.json` (the headline numbers).
 
 | Year | Revenue | Fixed cost | Net profit | Cycles |
 |---|---|---|---|---|
@@ -80,28 +64,19 @@ The committed files in `results/` come from the default run.
 | 2019 | £65,018 | £5,000 | £60,018 | 1,181 |
 | 2020 | £77,802 | £5,000 | £72,802 | 1,333 |
 
-- Revenue £70.3k a year, net profit £65.3k a year after the £5k fixed cost, 1,163 cycles a year.
-- The 5,000-cycle limit comes before the 10-year life, so the battery lasts 4.3 years; the
-  payback of the £500k capex is 7.7 years, so the investment does not pay for itself in that
-  time (lifetime net value –£219k, undiscounted).
-- Market 1 revenue is negative in every year: the battery buys in Market 1 and sells in
+- **Per year**: £70.3k of revenue, £65.3k after the fixed cost, 1,163 cycles.
+- **Lifetime**: the 5,000-cycle limit comes before the 10-year life, so the battery lasts 4.3
+  years and does not pay back its £500k capex (payback 7.7 years, lifetime net value –£219k,
+  undiscounted).
+- **Markets**: Market 1 revenue is negative every year: the battery buys in Market 1 and sells in
   Market 2, which pays £3.5/MWh more on average and £8.5/MWh more from 15:00 to 21:00.
-- Cycle definition: one cycle is a full nominal capacity (4 MWh) taken out of the storage; the
-  discharge loss counts, partial cycles add up.
-
-- Sensitivity: 12 hours of lookahead already give all the revenue that 24 or 48 hours give,
-  and a wear cost of about £11/MWh gives the highest lifetime net value (+£46k instead of
-  –£219k).
+- **Sensitivity**: 12 hours of lookahead already give the full revenue, and a wear cost of
+  £11/MWh gives the best lifetime net value (10 years, +£46k).
 
 ## Documentation
 
-Every module in `src/battery_dispatch/` opens with a docstring that explains its part in plain
-words (the formulation in `model.py`, the cleaning of the clock-change days in `data.py`, the
-rules re-checked in `validate.py`), and the tests in `tests/` read as examples of the expected
-behaviour. `python -m battery_dispatch --help` lists every option.
-
-On GitHub the Markdown files, tables and the diagram below render directly. Locally, any
-Markdown viewer works (in VS Code: open the file and press `Ctrl+Shift+V`).
+Each module in `src/battery_dispatch/` starts with a docstring explaining its part, and the
+tests in `tests/` show the expected behaviour.
 
 ## How it fits together
 
@@ -119,15 +94,11 @@ flowchart LR
 ```
 
 `cli.py` runs this pipeline. Only `params.py` and `data.py` read Excel; the model works on plain
-arrays and knows nothing about files.
+arrays.
 
 ## Tests
 
 ```bash
-pytest          # all tests, about 20 seconds
-ruff check .    # lint
+pytest          # about 20 seconds
+ruff check .
 ```
-
-The tests cover the optimiser on hand-computed cases, the energy balance across window
-boundaries, the validator (including a plan that deliberately breaks the rules), the economics,
-the workbook readers and the command line.

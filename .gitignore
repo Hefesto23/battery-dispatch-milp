@@ -4,5 +4,5 @@ __pycache__/
 .pytest_cache/
 .ruff_cache/
 
-# Exploração descartável
+# Throwaway runs and experiments
 scratch/

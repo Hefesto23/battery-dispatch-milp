@@ -9,10 +9,15 @@ ROUND_TRIP = 0.95 * 0.95
 
 def _soc_from_flows(result, soc_start_mwh):
     """Rebuild the state of charge from the charge and discharge alone."""
-    energy = soc_start_mwh + np.cumsum(
+    return soc_start_mwh + np.cumsum(
         0.95 * 0.5 * result.charge_mw - 0.5 / 0.95 * result.discharge_mw
     )
-    return energy
+
+
+def _earned(result, m1, m2):
+    """Market money of a plan, recomputed from prices and flows (Market 2 prices are hourly)."""
+    earned = 0.5 * np.sum(m1 * (result.discharge_m1_mw - result.charge_m1_mw))
+    return earned + 0.5 * np.sum(np.repeat(m2, 2) * (result.discharge_m2_mw - result.charge_m2_mw))
 
 
 def test_one_window_equals_a_direct_solve(params):
@@ -59,9 +64,7 @@ def test_profit_is_what_the_kept_decisions_earn(params):
     rng = np.random.default_rng(2)
     m1, m2 = rng.normal(60, 40, 144), rng.normal(60, 40, 72)
     result = run_rolling(m1, m2, params)
-    earned = 0.5 * np.sum(m1 * (result.discharge_m1_mw - result.charge_m1_mw))
-    earned += 0.5 * np.sum(np.repeat(m2, 2) * (result.discharge_m2_mw - result.charge_m2_mw))
-    assert result.profit_gbp == pytest.approx(earned)
+    assert result.profit_gbp == pytest.approx(_earned(result, m1, m2))
 
 
 def test_rejects_bad_arguments(params):
@@ -108,6 +111,12 @@ def test_wear_cost_means_fewer_cycles_and_profit_stays_market_money(params):
     # is not guaranteed in general, but it holds for these prices.
     assert worn.profit_gbp <= free.profit_gbp + 1e-6
     # The reported profit is what the kept decisions earn on the market, with no wear in it.
-    earned = 0.5 * np.sum(m1 * (worn.discharge_m1_mw - worn.charge_m1_mw))
-    earned += 0.5 * np.sum(np.repeat(m2, 2) * (worn.discharge_m2_mw - worn.charge_m2_mw))
-    assert worn.profit_gbp == pytest.approx(earned)
+    assert worn.profit_gbp == pytest.approx(_earned(worn, m1, m2))
+
+
+def test_progress_is_reported_once_per_day(params):
+    rng = np.random.default_rng(5)
+    m1, m2 = rng.normal(60, 40, 144), rng.normal(60, 40, 72)  # three days
+    calls = []
+    run_rolling(m1, m2, params, progress=lambda done, total: calls.append((done, total)))
+    assert calls == [(1, 3), (2, 3), (3, 3)]

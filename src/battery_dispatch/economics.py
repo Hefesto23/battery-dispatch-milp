@@ -2,8 +2,7 @@
 
 Definitions used here:
 
-* **Revenue** is what the plan earns in the two markets: price times energy sold minus price
-  times energy bought, each half-hour. Market 2 prices are hourly and cover both half-hours.
+* **Revenue** is what the plan earns in the two markets (``model.market_revenue``).
 * **Cycle**: one cycle is a full capacity's worth of energy passing through the storage, and
   partial cycles add up. It is counted on the energy *taken out of the storage* (what is
   delivered to the grid plus the discharge losses), divided by the nominal capacity.
@@ -12,8 +11,8 @@ Definitions used here:
 * **Years** are calendar years. A year that is only partly covered by the data (a shorter
   run) has its fixed cost prorated, and the "per year" figures are annualised.
 
-Wear is only reported, not fed back into the dispatch: the battery is assumed to keep its
-nominal capacity while the plan is made.
+Degradation is only reported, not fed back into the dispatch: the battery is assumed to keep
+its nominal capacity while the plan is made.
 """
 
 from __future__ import annotations
@@ -25,7 +24,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from battery_dispatch.model import HALF_HOUR, Dispatch
+from battery_dispatch.model import HALF_HOUR, Dispatch, market_revenue
 from battery_dispatch.params import BatteryParams, EconomicParams
 from battery_dispatch.rolling import STEPS_PER_DAY
 
@@ -83,12 +82,10 @@ def summarise(
         battery: Technical parameters (the discharge loss and capacity define a cycle).
         economics: Capex, fixed cost, lifetime and degradation.
     """
-    c1 = np.asarray(plan.charge_m1_mw, dtype=float)
     d1 = np.asarray(plan.discharge_m1_mw, dtype=float)
-    c2 = np.asarray(plan.charge_m2_mw, dtype=float)
     d2 = np.asarray(plan.discharge_m2_mw, dtype=float)
     year_of = np.asarray(years, dtype=int)
-    n = len(c1)
+    n = len(d1)
     if n == 0:
         raise ValueError("The plan is empty")
     if len(year_of) != n:
@@ -99,12 +96,7 @@ def summarise(
         raise ValueError(f"Market 2 has {len(prices_m2)} prices for a plan of {n} half-hours")
 
     # Money and storage throughput of every half-hour; the yearly figures just add them up.
-    money_m1 = np.zeros(n)
-    money_m2 = np.zeros(n)
-    if prices_m1 is not None:
-        money_m1 = HALF_HOUR * np.asarray(prices_m1, dtype=float) * (d1 - c1)
-    if prices_m2 is not None:
-        money_m2 = HALF_HOUR * np.repeat(np.asarray(prices_m2, dtype=float), 2) * (d2 - c2)
+    money_m1, money_m2 = market_revenue(plan, prices_m1, prices_m2)
     taken_from_storage_mwh = HALF_HOUR * (d1 + d2) / battery.discharge_efficiency
     cycles = taken_from_storage_mwh / battery.capacity_mwh
 

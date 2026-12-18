@@ -1,13 +1,13 @@
 import numpy as np
 import pytest
 
-from battery_dispatch.model import solve_dispatch, solve_market_1
+from battery_dispatch.model import solve_dispatch
 
 ROUND_TRIP = 0.95 * 0.95  # 0.9025: energy kept after charging and discharging
 
 
 def test_buys_cheap_then_sells_dear(params):
-    result = solve_market_1([10.0, 100.0], soc_start_mwh=0.0, params=params)
+    result = solve_dispatch([10.0, 100.0], None, soc_start_mwh=0.0, params=params)
     # Charge 2 MW for half an hour (1 MWh in, 0.95 stored), sell it all in the next half-hour.
     assert result.profit_gbp == pytest.approx(100 * ROUND_TRIP - 10 * 1.0)
     assert result.charge_mw[0] == pytest.approx(2.0)
@@ -16,20 +16,20 @@ def test_buys_cheap_then_sells_dear(params):
 
 def test_flat_prices_mean_no_trading(params):
     # Round trip loses ~10% of the energy, so buying and selling at the same price loses money.
-    result = solve_market_1([50.0] * 4, soc_start_mwh=0.0, params=params)
+    result = solve_dispatch([50.0] * 4, None, soc_start_mwh=0.0, params=params)
     assert result.profit_gbp == pytest.approx(0.0)
     assert result.charge_mw.sum() == pytest.approx(0.0)
 
 
 def test_never_stores_more_than_capacity(params):
     prices = [5.0] * 12 + [200.0] * 12
-    result = solve_market_1(prices, soc_start_mwh=0.0, params=params)
+    result = solve_dispatch(prices, None, soc_start_mwh=0.0, params=params)
     assert result.soc_mwh.max() == pytest.approx(params.capacity_mwh)  # fills up...
     assert result.soc_mwh.max() <= params.capacity_mwh + 1e-9  # ...but never beyond
 
 
 def test_uses_energy_already_in_the_battery(params):
-    result = solve_market_1([100.0, 100.0], soc_start_mwh=2.0, params=params)
+    result = solve_dispatch([100.0, 100.0], None, soc_start_mwh=2.0, params=params)
     # Nothing to buy; sell what is stored: 2 MWh * 0.95 reaches the grid at £100.
     assert result.profit_gbp == pytest.approx(2.0 * 0.95 * 100)
     assert result.soc_mwh[-1] == pytest.approx(0.0)
@@ -153,7 +153,7 @@ def test_the_binary_costs_nothing_when_it_is_not_needed(params):
     # One market, positive prices: the 10% round-trip loss already rules out charging and
     # discharging together, so the constraint changes nothing.
     prices = np.random.default_rng(7).uniform(20.0, 150.0, 48)
-    with_binary = solve_market_1(prices, soc_start_mwh=0.0, params=params)
+    with_binary = solve_dispatch(prices, None, soc_start_mwh=0.0, params=params)
     without = solve_dispatch(
         prices, None, soc_start_mwh=0.0, params=params, forbid_simultaneous=False
     )
@@ -166,7 +166,7 @@ def test_the_binary_costs_nothing_when_it_is_not_needed(params):
 def test_a_spread_smaller_than_the_wear_is_not_traded(params):
     # Buy at 10, sell at 100: a margin of 100 * 0.9025 - 10 = £80.25 (see the first test).
     prices = [10.0, 100.0]
-    free = solve_market_1(prices, soc_start_mwh=0.0, params=params)
+    free = solve_dispatch(prices, None, soc_start_mwh=0.0, params=params)
     assert free.discharge_mw.sum() > 0
     # The trade takes 0.95 MWh out of storage. Wear above 80.25 / 0.95 = 84.5 makes it lose money.
     worn = solve_dispatch(prices, None, 0.0, params, wear_cost_gbp_per_mwh=90.0)
@@ -176,7 +176,7 @@ def test_a_spread_smaller_than_the_wear_is_not_traded(params):
 
 def test_profit_reports_market_money_not_the_wear(params):
     # A wear cost below the margin leaves the plan unchanged, and so its profit.
-    free = solve_market_1([10.0, 100.0], soc_start_mwh=0.0, params=params)
+    free = solve_dispatch([10.0, 100.0], None, soc_start_mwh=0.0, params=params)
     worn = solve_dispatch([10.0, 100.0], None, 0.0, params, wear_cost_gbp_per_mwh=20.0)
     assert worn.discharge_mw == pytest.approx(free.discharge_mw)
     assert worn.profit_gbp == pytest.approx(free.profit_gbp)
@@ -185,7 +185,7 @@ def test_profit_reports_market_money_not_the_wear(params):
 def test_wear_cost_keeps_only_the_best_trades(params):
     # Two spreads, a wide and a narrow one. With wear, only the wide one is worth cycling for.
     prices = [10.0, 100.0, 40.0, 60.0]
-    free = solve_market_1(prices, soc_start_mwh=0.0, params=params)
+    free = solve_dispatch(prices, None, soc_start_mwh=0.0, params=params)
     worn = solve_dispatch(prices, None, 0.0, params, wear_cost_gbp_per_mwh=25.0)
     assert free.discharge_mw[3] > 0  # 40 -> 60 pays without wear...
     assert worn.discharge_mw[3] == pytest.approx(0.0)  # ...but not after £25/MWh of wear

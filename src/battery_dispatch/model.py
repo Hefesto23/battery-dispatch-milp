@@ -56,32 +56,50 @@ _MIP_GAP = 1e-6  # accept a plan within 0.0001% of the proven optimum
 
 @dataclass(frozen=True)
 class Dispatch:
-    """Optimal decisions for one window, one entry per half-hour.
+    """Battery decisions, one entry per half-hour.
 
-    ``charge_mw`` and ``discharge_mw`` are the totals at the grid connection (both markets
-    added up). The ``*_m1_mw`` and ``*_m2_mw`` arrays split them by market; the Market 2
-    arrays repeat the hourly commitment in both half-hours of the hour.
+    Power is at the grid connection, split by market; the Market 2 arrays repeat the hourly
+    commitment in both half-hours of the hour. ``charge_mw`` and ``discharge_mw`` add the two
+    markets up.
     """
 
-    charge_mw: np.ndarray
-    discharge_mw: np.ndarray
-    soc_mwh: np.ndarray  # energy stored at the end of each half-hour
-    profit_gbp: float
     charge_m1_mw: np.ndarray
     discharge_m1_mw: np.ndarray
     charge_m2_mw: np.ndarray
     discharge_m2_mw: np.ndarray
+    soc_mwh: np.ndarray  # energy stored at the end of each half-hour
+    profit_gbp: float  # market money only, without any wear cost
+
+    @property
+    def charge_mw(self) -> np.ndarray:
+        return self.charge_m1_mw + self.charge_m2_mw
+
+    @property
+    def discharge_mw(self) -> np.ndarray:
+        return self.discharge_m1_mw + self.discharge_m2_mw
 
 
 class SolverError(RuntimeError):
     """Raised when the optimiser does not return an optimal solution."""
 
 
-def solve_market_1(
-    prices: Sequence[float], soc_start_mwh: float, params: BatteryParams
-) -> Dispatch:
-    """Maximise profit trading only in Market 1, knowing every price in advance."""
-    return solve_dispatch(prices, None, soc_start_mwh, params)
+def market_revenue(
+    plan: Dispatch, prices_m1: Sequence[float] | None, prices_m2: Sequence[float] | None
+) -> tuple[np.ndarray, np.ndarray]:
+    """Money earned in each half-hour in Market 1 and in Market 2: price × (sold − bought).
+
+    An hourly Market 2 price applies to both half-hours of its hour. A market without prices
+    (``None``) earns nothing.
+    """
+    n = len(plan.charge_m1_mw)
+    money_m1, money_m2 = np.zeros(n), np.zeros(n)
+    if prices_m1 is not None:
+        p1 = np.asarray(prices_m1, dtype=float)
+        money_m1 = HALF_HOUR * p1 * (plan.discharge_m1_mw - plan.charge_m1_mw)
+    if prices_m2 is not None:
+        p2 = np.repeat(np.asarray(prices_m2, dtype=float), 2)
+        money_m2 = HALF_HOUR * p2 * (plan.discharge_m2_mw - plan.charge_m2_mw)
+    return money_m1, money_m2
 
 
 def solve_dispatch(
@@ -106,7 +124,7 @@ def solve_dispatch(
         wear_cost_gbp_per_mwh: Cost charged in the objective per MWh taken out of the
             storage. Zero (the default) ignores wear. ``profit_gbp`` excludes it.
     """
-    p1, p2, n = _prepare_prices(prices_m1, prices_m2)
+    p1, p2, n = check_prices(prices_m1, prices_m2)
     if not 0 <= soc_start_mwh <= params.capacity_mwh + _NOISE:
         raise ValueError(
             f"soc_start_mwh must be in [0, {params.capacity_mwh}], got {soc_start_mwh}"
@@ -216,26 +234,21 @@ def solve_dispatch(
         raise SolverError(f"Optimiser did not find an optimal plan: {result.message}")
 
     x = result.x
-    charge_m1, discharge_m1 = _clean(x[c1]), _clean(x[d1])
-    charge_m2 = np.repeat(_clean(x[c2]), 2)[:n]
-    discharge_m2 = np.repeat(_clean(x[d2]), 2)[:n]
     wear_paid = wear * (HALF_HOUR * x[d1].sum() + HOUR * x[d2].sum())
     return Dispatch(
-        charge_mw=charge_m1 + charge_m2,
-        discharge_mw=discharge_m1 + discharge_m2,
+        charge_m1_mw=_clean(x[c1]),
+        discharge_m1_mw=_clean(x[d1]),
+        charge_m2_mw=np.repeat(_clean(x[c2]), 2)[:n],
+        discharge_m2_mw=np.repeat(_clean(x[d2]), 2)[:n],
         soc_mwh=np.clip(x[soc], 0.0, params.capacity_mwh),
         profit_gbp=float(-result.fun + wear_paid),  # market money only, without the wear
-        charge_m1_mw=charge_m1,
-        discharge_m1_mw=discharge_m1,
-        charge_m2_mw=charge_m2,
-        discharge_m2_mw=discharge_m2,
     )
 
 
-def _prepare_prices(
+def check_prices(
     prices_m1: Sequence[float] | None, prices_m2: Sequence[float] | None
 ) -> tuple[np.ndarray | None, np.ndarray | None, int]:
-    """Validate the price inputs and return them as arrays with the window length."""
+    """Validate the prices of one or both markets; return them as arrays and the half-hours."""
     if prices_m1 is None and prices_m2 is None:
         raise ValueError("Give prices for at least one market")
     p1 = None if prices_m1 is None else np.asarray(prices_m1, dtype=float)
@@ -247,7 +260,7 @@ def _prepare_prices(
         )
     n = len(p1) if p1 is not None else 2 * len(p2)
     if n == 0:
-        raise ValueError("The window is empty")
+        raise ValueError("There are no prices to dispatch against")
     for prices in (p1, p2):
         if prices is not None and not np.isfinite(prices).all():
             raise ValueError("Prices must be finite numbers")

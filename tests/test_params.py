@@ -7,7 +7,7 @@ Two kinds of workbook are used:
 * the real exercise workbook in ``data/``, which guards the actual numbers of the exercise.
 """
 
-from dataclasses import FrozenInstanceError
+from dataclasses import FrozenInstanceError, replace
 from pathlib import Path
 
 import pandas as pd
@@ -33,23 +33,6 @@ ECONOMIC_ROWS = [
     ("Capex", 750_000.0),
     ("Fixed Operational Costs", 7_500.0),
 ]
-
-# A valid set of economic values, used as the base for the "one bad value" tests.
-GOOD_ECONOMICS = {
-    "lifetime_years": 10.0,
-    "lifetime_cycles": 5000.0,
-    "degradation_pct_per_cycle": 0.001,
-    "capex_gbp": 500_000.0,
-    "fixed_cost_gbp_per_year": 5_000.0,
-}
-# The same for the battery.
-GOOD_BATTERY = {
-    "max_charge_mw": 2.0,
-    "max_discharge_mw": 2.0,
-    "capacity_mwh": 4.0,
-    "charge_loss": 0.05,
-    "discharge_loss": 0.05,
-}
 
 
 def _write_workbook(tmp_path, rows):
@@ -113,26 +96,26 @@ def test_missing_file_says_where_to_put_it(tmp_path):
         BatteryParams.from_excel(tmp_path / "nope.xlsx")
 
 
-def test_the_exercise_workbook_gives_the_exercise_battery():
+def test_the_exercise_workbook_gives_the_exercise_battery(params):
     """2 MW / 4 MWh, and the 0.05 values are read as losses (95% efficiency), not as 5%."""
     battery = BatteryParams.from_excel(WORKBOOK)
-    assert battery == BatteryParams(2.0, 2.0, 4.0, charge_loss=0.05, discharge_loss=0.05)
+    assert battery == params
     assert battery.charge_efficiency * battery.discharge_efficiency == pytest.approx(0.9025)
 
 
 # --- BatteryParams: the values themselves ---------------------------------------------------
 
 
-def test_losses_become_efficiencies():
+def test_losses_become_efficiencies(params):
     """The workbook gives losses; the model needs the fraction that survives."""
-    p = BatteryParams(2.0, 2.0, 4.0, charge_loss=0.1, discharge_loss=0.2)
+    p = replace(params, charge_loss=0.1, discharge_loss=0.2)
     assert p.charge_efficiency == pytest.approx(0.9)
     assert p.discharge_efficiency == pytest.approx(0.8)
 
 
-def test_a_lossless_battery_is_allowed():
+def test_a_lossless_battery_is_allowed(params):
     """Zero loss is a valid (if unrealistic) battery: the lower bound is inclusive."""
-    p = BatteryParams(2.0, 2.0, 4.0, charge_loss=0.0, discharge_loss=0.0)
+    p = replace(params, charge_loss=0.0, discharge_loss=0.0)
     assert p.charge_efficiency == 1.0
     assert p.discharge_efficiency == 1.0
 
@@ -147,17 +130,16 @@ def test_a_lossless_battery_is_allowed():
         ("discharge_loss", -0.1),  # would create energy
     ],
 )
-def test_invalid_values_are_rejected(field, value):
+def test_invalid_values_are_rejected(params, field, value):
     """Impossible values fail at construction, naming the offending field."""
     with pytest.raises(ValueError, match=field):
-        BatteryParams(**{**GOOD_BATTERY, field: value})
+        replace(params, **{field: value})
 
 
-def test_battery_params_cannot_be_changed_after_creation():
+def test_battery_params_cannot_be_changed_after_creation(params):
     """The dataclass is frozen, so no module can alter the battery another one is using."""
-    battery = BatteryParams(**GOOD_BATTERY)
     with pytest.raises(FrozenInstanceError):
-        battery.capacity_mwh = 10.0
+        params.capacity_mwh = 10.0
 
 
 # --- EconomicParams: reading the workbook ---------------------------------------------------
@@ -189,18 +171,16 @@ def test_missing_economic_file_says_where_to_put_it(tmp_path):
         EconomicParams.from_excel(tmp_path / "nope.xlsx")
 
 
-def test_the_exercise_workbook_gives_the_exercise_economics():
+def test_the_exercise_workbook_gives_the_exercise_economics(economics):
     """10 years, 5000 cycles, 0.001 % per cycle, £500k capex and £5k per year."""
-    economics = EconomicParams.from_excel(WORKBOOK)
-    assert economics == EconomicParams(**GOOD_ECONOMICS)
+    assert EconomicParams.from_excel(WORKBOOK) == economics
 
 
 # --- EconomicParams: the values themselves --------------------------------------------------
 
 
-def test_degradation_is_given_in_percent_not_as_a_fraction():
+def test_degradation_is_given_in_percent_not_as_a_fraction(economics):
     """The workbook says "in %, not as a fraction": 0.001 means 0.001 %, which is 1e-5."""
-    economics = EconomicParams(**GOOD_ECONOMICS)
     assert economics.degradation_per_cycle == pytest.approx(1e-5)
     # Over the whole 5000-cycle budget the battery loses 5% of its volume, not 5000 times more.
     assert 5000 * economics.degradation_per_cycle == pytest.approx(0.05)
@@ -217,26 +197,21 @@ def test_degradation_is_given_in_percent_not_as_a_fraction():
         ("fixed_cost_gbp_per_year", -1.0),
     ],
 )
-def test_invalid_economic_values_are_rejected(field, value):
+def test_invalid_economic_values_are_rejected(economics, field, value):
     """Impossible values fail at construction, naming the offending field."""
     with pytest.raises(ValueError, match=field):
-        EconomicParams(**{**GOOD_ECONOMICS, field: value})
+        replace(economics, **{field: value})
 
 
-def test_zero_costs_and_zero_degradation_are_allowed():
+def test_zero_costs_and_zero_degradation_are_allowed(economics):
     """A free, non-degrading battery is a legitimate what-if for a sensitivity run."""
-    economics = EconomicParams(
-        lifetime_years=10.0,
-        lifetime_cycles=5000.0,
-        degradation_pct_per_cycle=0.0,
-        capex_gbp=0.0,
-        fixed_cost_gbp_per_year=0.0,
+    free = replace(
+        economics, degradation_pct_per_cycle=0.0, capex_gbp=0.0, fixed_cost_gbp_per_year=0.0
     )
-    assert economics.degradation_per_cycle == 0.0
+    assert free.degradation_per_cycle == 0.0
 
 
-def test_economic_params_cannot_be_changed_after_creation():
+def test_economic_params_cannot_be_changed_after_creation(economics):
     """Frozen, like BatteryParams."""
-    economics = EconomicParams(**GOOD_ECONOMICS)
     with pytest.raises(FrozenInstanceError):
         economics.capex_gbp = 1.0

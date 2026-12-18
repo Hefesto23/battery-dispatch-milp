@@ -1,6 +1,232 @@
-from battery_dispatch.cli import main
+"""Tests for the command line: period selection, the whole pipeline, files and error handling.
+
+The pipeline tests use a small synthetic price workbook (a few days with a daily price cycle)
+so they run in about a second. The real three-year run is done by hand, not in the tests.
+"""
+
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from battery_dispatch.cli import build_parser, format_report, main, run, select_period
+from battery_dispatch.data import load_prices
+from battery_dispatch.params import BatteryParams, EconomicParams
+
+# The real parameter workbook is part of the repo, so the tests can use it directly.
+PARAMS = Path(__file__).resolve().parent.parent / "data" / "attachment_1.xlsx"
 
 
-def test_main_says_hello(capsys):
-    assert main() == 0
-    assert "hello" in capsys.readouterr().out
+def _write_prices(path, days, amplitude=30.0):
+    """Write a price workbook in the layout of the Aurora file, starting on 2018-01-01.
+
+    Prices follow a daily cycle: cheap at night, expensive in the evening, so a battery has
+    something to do. Market 1 is the same cycle with a small half-hourly wobble.
+    A small ``amplitude`` gives a spread too thin to pay for the 10% round-trip loss.
+    """
+    half_hours = pd.date_range("2018-01-01", periods=48 * days, freq="30min")
+    hours = pd.date_range("2018-01-01", periods=24 * days, freq="h")
+    hour_of_day = np.asarray(hours.hour)
+    hourly = 50 + amplitude * np.sin((hour_of_day - 12) / 24 * 2 * np.pi)
+    wobble = np.where(np.arange(len(half_hours)) % 2 == 0, 1.0, -1.0)
+    half_hourly = np.repeat(hourly, 2) + wobble * amplitude / 30
+    with pd.ExcelWriter(path) as writer:
+        pd.DataFrame({"price": half_hourly}, index=half_hours).to_excel(
+            writer, sheet_name="Half-hourly data"
+        )
+        pd.DataFrame({"price": hourly}, index=hours).to_excel(writer, sheet_name="Hourly data")
+    return path
+
+
+@pytest.fixture
+def prices_file(tmp_path):
+    return _write_prices(tmp_path / "prices.xlsx", days=4)
+
+
+@pytest.fixture
+def prices(prices_file):
+    return load_prices(prices_file)
+
+
+# --- select_period --------------------------------------------------------------------------
+
+
+def test_period_includes_both_end_days(prices):
+    """--start and --end are whole days and both are inclusive."""
+    period = select_period(prices, pd.Timestamp("2018-01-02"), pd.Timestamp("2018-01-03"))
+    assert len(period) == 96
+    assert period.index[0] == pd.Timestamp("2018-01-02 00:00")
+    assert period.index[-1] == pd.Timestamp("2018-01-03 23:30")
+
+
+def test_period_defaults_to_all_the_data(prices):
+    """With no dates, everything is used."""
+    assert len(select_period(prices, None, None)) == len(prices)
+
+
+def test_a_time_of_day_in_the_date_is_ignored(prices):
+    """ "2018-01-02 15:00" means the day 2018-01-02, so the period still has whole days."""
+    period = select_period(prices, pd.Timestamp("2018-01-02 15:00"), None)
+    assert period.index[0] == pd.Timestamp("2018-01-02 00:00")
+
+
+@pytest.mark.parametrize(
+    ("start", "end", "message"),
+    [
+        ("2018-01-03", "2018-01-02", "after"),  # start after end
+        ("2019-01-01", "2019-01-05", "No prices"),  # outside the data
+    ],
+)
+def test_bad_periods_are_rejected(prices, start, end, message):
+    """Reversed or empty periods fail with a message that says what is wrong."""
+    with pytest.raises(ValueError, match=message):
+        select_period(prices, pd.Timestamp(start), pd.Timestamp(end))
+
+
+def test_data_that_does_not_hold_whole_days_is_rejected(prices):
+    """The optimiser works in days; a half day of data is refused, not silently trimmed."""
+    with pytest.raises(ValueError, match="whole days"):
+        select_period(prices.iloc[:-10], None, None)
+
+
+# --- run (the pipeline without files) -------------------------------------------------------
+
+
+def test_run_returns_a_validated_profitable_plan(prices):
+    """On a price cycle with a wide spread the battery earns money, and the plan is valid."""
+    result = run(prices, BatteryParams.from_excel(PARAMS), EconomicParams.from_excel(PARAMS))
+    assert result.validation.ok
+    assert result.plan.profit_gbp > 0
+    assert len(result.plan.soc_mwh) == len(prices)
+    # Revenue in the summary is the profit of the plan, counted a second way.
+    total_revenue = sum(y.revenue_gbp for y in result.summary.years)
+    assert total_revenue == pytest.approx(result.plan.profit_gbp)
+
+
+def test_run_only_optimises_the_period_asked_for(prices):
+    """Two days out of four means two days of decisions."""
+    result = run(
+        prices,
+        BatteryParams.from_excel(PARAMS),
+        EconomicParams.from_excel(PARAMS),
+        start=pd.Timestamp("2018-01-03"),
+    )
+    assert len(result.plan.soc_mwh) == 96
+
+
+def test_a_negative_lookahead_is_rejected(prices):
+    """Fail early with the name of the argument."""
+    with pytest.raises(ValueError, match="lookahead_hours"):
+        run(
+            prices,
+            BatteryParams.from_excel(PARAMS),
+            EconomicParams.from_excel(PARAMS),
+            lookahead_hours=-1,
+        )
+
+
+def test_the_report_has_the_headline_numbers(prices):
+    """The text report mentions the figures a reader looks for first."""
+    result = run(prices, BatteryParams.from_excel(PARAMS), EconomicParams.from_excel(PARAMS))
+    report = format_report(result)
+    for expected in ["Net profit per year", "Cycles per year", "Payback", "Validation: OK"]:
+        assert expected in report
+
+
+# --- main (command line, files) -------------------------------------------------------------
+
+
+def test_main_writes_the_three_result_files(prices_file, tmp_path, capsys):
+    """A normal run exits 0, prints the report and writes dispatch, yearly and summary."""
+    out = tmp_path / "out"
+    code = main(["--params", str(PARAMS), "--prices", str(prices_file), "--output", str(out)])
+
+    assert code == 0
+    assert "Net profit per year" in capsys.readouterr().out
+    dispatch = pd.read_csv(out / "dispatch.csv", index_col="time", parse_dates=True)
+    assert len(dispatch) == 4 * 48
+    for column in ["price_m1", "price_m2", "charge_m1_mw", "discharge_m2_mw", "soc_mwh"]:
+        assert column in dispatch.columns
+    assert (out / "yearly.csv").exists()
+    summary = json.loads((out / "summary.json").read_text(encoding="utf-8"))
+    assert summary["validation_ok"] is True
+    assert summary["days"] == 4
+
+
+def test_main_respects_start_and_end(prices_file, tmp_path):
+    """--start and --end reach the optimiser: 2 of the 4 days are written."""
+    out = tmp_path / "out"
+    args = ["--params", str(PARAMS), "--prices", str(prices_file), "--output", str(out)]
+    assert main([*args, "--start", "2018-01-02", "--end", "2018-01-03"]) == 0
+    assert len(pd.read_csv(out / "dispatch.csv")) == 2 * 48
+
+
+def test_main_creates_the_output_folder(prices_file, tmp_path):
+    """A folder that does not exist yet (even a nested one) is created."""
+    out = tmp_path / "a" / "b"
+    assert main(["--params", str(PARAMS), "--prices", str(prices_file), "--output", str(out)]) == 0
+    assert (out / "summary.json").exists()
+
+
+def test_a_battery_that_never_pays_back_writes_valid_json(tmp_path):
+    """With a price spread thinner than the losses nothing is earned: payback is infinite.
+
+    JSON has no infinity, so the file must say null (and still be loadable by any parser).
+    """
+    flat = _write_prices(tmp_path / "flat.xlsx", days=3, amplitude=1.0)
+    out = tmp_path / "out"
+    assert main(["--params", str(PARAMS), "--prices", str(flat), "--output", str(out)]) == 0
+    text = (out / "summary.json").read_text(encoding="utf-8")
+    assert "Infinity" not in text
+    assert json.loads(text)["payback_years"] is None
+
+
+def test_a_missing_file_gives_a_message_not_a_traceback(tmp_path, capsys, caplog):
+    """The user gets a one-line error and a non-zero exit code."""
+    code = main(["--params", str(PARAMS), "--prices", str(tmp_path / "nope.xlsx")])
+    assert code == 1
+    assert "Price file not found" in caplog.text
+    assert capsys.readouterr().out == ""  # nothing is printed as if it had worked
+
+
+def test_bad_dates_are_reported_by_the_parser(capsys):
+    """argparse rejects a malformed date with its usual usage message (exit code 2)."""
+    with pytest.raises(SystemExit) as error:
+        main(["--start", "not-a-date"])
+    assert error.value.code == 2
+    assert "YYYY-MM-DD" in capsys.readouterr().err
+
+
+def test_help_lists_the_options(capsys):
+    """--help works and documents every option."""
+    with pytest.raises(SystemExit) as error:
+        main(["--help"])
+    assert error.value.code == 0
+    text = capsys.readouterr().out
+    for option in ["--params", "--prices", "--start", "--end", "--lookahead-hours", "--output"]:
+        assert option in text
+
+
+def test_defaults_point_at_the_files_in_data_and_results():
+    """With no arguments the program looks in data/ and writes to results/."""
+    args = build_parser().parse_args([])
+    assert args.params == Path("data/attachment_1.xlsx")
+    assert args.prices == Path("data/attachment_2.xlsx")
+    assert args.output == Path("results")
+    assert args.lookahead_hours == 24
+
+
+def test_python_dash_m_works():
+    """``python -m battery_dispatch`` is wired up (this also checks the package is installed)."""
+    done = subprocess.run(
+        [sys.executable, "-m", "battery_dispatch", "--help"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert done.returncode == 0
+    assert "--lookahead-hours" in done.stdout

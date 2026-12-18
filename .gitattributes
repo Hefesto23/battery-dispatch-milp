@@ -1,0 +1,3 @@
+# Same line endings on every OS: LF in the repository and in every checkout.
+* text=auto eol=lf
+*.xlsx binary

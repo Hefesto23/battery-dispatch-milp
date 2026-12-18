@@ -1,0 +1,18 @@
+{
+  "period_start": "2018-01-01",
+  "period_end": "2020-12-31",
+  "days": 1096,
+  "lookahead_hours": 24,
+  "total_revenue_gbp": 210880.54035027802,
+  "revenue_per_year_gbp": 70293.51345009268,
+  "net_profit_per_year_gbp": 65293.51345009267,
+  "cycles_per_year": 1163.295394736844,
+  "years_to_cycle_limit": 4.298134439989836,
+  "lifetime_years": 4.298134439989836,
+  "payback_years": 7.657728518196172,
+  "lifetime_net_value_gbp": -219359.70113221713,
+  "capacity_retained": 0.9651011381578947,
+  "validation_ok": true,
+  "max_balance_error_mwh": 1.2141576632984652e-10,
+  "max_overlap_mw": 0.0
+}

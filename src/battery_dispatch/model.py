@@ -29,6 +29,12 @@ optimiser finds two tricks that look profitable on paper but are physically impo
 The constraints ``charge <= max_charge * u`` and ``discharge <= max_discharge * (1 - u)``
 close both: when ``u = 1`` the discharge is forced to zero, and when ``u = 0`` the charge is.
 The connection limits are the tightest possible big-M values.
+
+Wear cost (optional, off by default): the battery has a budget of cycles, so every MWh taken
+out of the storage uses up part of the capex. ``wear_cost_gbp_per_mwh`` charges that in the
+objective, per MWh *taken from storage* (delivered energy plus the discharge loss), which is
+the same quantity a cycle is counted on. A trade is then made only if its margin beats the
+wear it causes. The cost only steers the plan; the reported profit is still market money.
 """
 
 from __future__ import annotations
@@ -85,6 +91,7 @@ def solve_dispatch(
     params: BatteryParams,
     *,
     forbid_simultaneous: bool = True,
+    wear_cost_gbp_per_mwh: float = 0.0,
 ) -> Dispatch:
     """Maximise profit over one window, knowing every price in advance (perfect foresight).
 
@@ -96,12 +103,16 @@ def solve_dispatch(
         params: Battery specification.
         forbid_simultaneous: Forbid charging and discharging in the same half-hour. Always
             leave this on; it exists so the tests can show what goes wrong without it.
+        wear_cost_gbp_per_mwh: Cost charged in the objective per MWh taken out of the
+            storage. Zero (the default) ignores wear. ``profit_gbp`` excludes it.
     """
     p1, p2, n = _prepare_prices(prices_m1, prices_m2)
     if not 0 <= soc_start_mwh <= params.capacity_mwh + _NOISE:
         raise ValueError(
             f"soc_start_mwh must be in [0, {params.capacity_mwh}], got {soc_start_mwh}"
         )
+    if not (np.isfinite(wear_cost_gbp_per_mwh) and wear_cost_gbp_per_mwh >= 0):
+        raise ValueError(f"wear_cost_gbp_per_mwh must be >= 0, got {wear_cost_gbp_per_mwh}")
 
     hours = (n + 1) // 2
     eta_c, eta_d = params.charge_efficiency, params.discharge_efficiency
@@ -115,13 +126,15 @@ def solve_dispatch(
     size = 4 * n + 2 * hours
 
     # Objective (minimise): buying costs money, selling earns it. A Market 2 decision
-    # trades one full hour of energy, a Market 1 decision half an hour.
+    # trades one full hour of energy, a Market 1 decision half an hour. Wear is charged on
+    # the energy a discharge takes out of the storage: delivered energy / eta_d.
+    wear = wear_cost_gbp_per_mwh / eta_d
     cost = np.concatenate(
         [
             price_m1 * HALF_HOUR,
-            -price_m1 * HALF_HOUR,
+            (wear - price_m1) * HALF_HOUR,
             price_m2 * HOUR,
-            -price_m2 * HOUR,
+            (wear - price_m2) * HOUR,
             np.zeros(n),
             np.zeros(n),
         ]
@@ -206,11 +219,12 @@ def solve_dispatch(
     charge_m1, discharge_m1 = _clean(x[c1]), _clean(x[d1])
     charge_m2 = np.repeat(_clean(x[c2]), 2)[:n]
     discharge_m2 = np.repeat(_clean(x[d2]), 2)[:n]
+    wear_paid = wear * (HALF_HOUR * x[d1].sum() + HOUR * x[d2].sum())
     return Dispatch(
         charge_mw=charge_m1 + charge_m2,
         discharge_mw=discharge_m1 + discharge_m2,
         soc_mwh=np.clip(x[soc], 0.0, params.capacity_mwh),
-        profit_gbp=float(-result.fun),
+        profit_gbp=float(-result.fun + wear_paid),  # market money only, without the wear
         charge_m1_mw=charge_m1,
         discharge_m1_mw=discharge_m1,
         charge_m2_mw=charge_m2,

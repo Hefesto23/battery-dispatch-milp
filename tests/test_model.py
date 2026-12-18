@@ -158,3 +158,40 @@ def test_the_binary_costs_nothing_when_it_is_not_needed(params):
         prices, None, soc_start_mwh=0.0, params=params, forbid_simultaneous=False
     )
     assert with_binary.profit_gbp == pytest.approx(without.profit_gbp)
+
+
+# --- Wear cost ----------------------------------------------------------------------------
+
+
+def test_a_spread_smaller_than_the_wear_is_not_traded(params):
+    # Buy at 10, sell at 100: a margin of 100 * 0.9025 - 10 = £80.25 (see the first test).
+    prices = [10.0, 100.0]
+    free = solve_market_1(prices, soc_start_mwh=0.0, params=params)
+    assert free.discharge_mw.sum() > 0
+    # The trade takes 0.95 MWh out of storage. Wear above 80.25 / 0.95 = 84.5 makes it lose money.
+    worn = solve_dispatch(prices, None, 0.0, params, wear_cost_gbp_per_mwh=90.0)
+    assert worn.discharge_mw.sum() == pytest.approx(0.0)
+    assert worn.profit_gbp == pytest.approx(0.0)
+
+
+def test_profit_reports_market_money_not_the_wear(params):
+    # A wear cost below the margin leaves the plan unchanged, and so its profit.
+    free = solve_market_1([10.0, 100.0], soc_start_mwh=0.0, params=params)
+    worn = solve_dispatch([10.0, 100.0], None, 0.0, params, wear_cost_gbp_per_mwh=20.0)
+    assert worn.discharge_mw == pytest.approx(free.discharge_mw)
+    assert worn.profit_gbp == pytest.approx(free.profit_gbp)
+
+
+def test_wear_cost_keeps_only_the_best_trades(params):
+    # Two spreads, a wide and a narrow one. With wear, only the wide one is worth cycling for.
+    prices = [10.0, 100.0, 40.0, 60.0]
+    free = solve_market_1(prices, soc_start_mwh=0.0, params=params)
+    worn = solve_dispatch(prices, None, 0.0, params, wear_cost_gbp_per_mwh=25.0)
+    assert free.discharge_mw[3] > 0  # 40 -> 60 pays without wear...
+    assert worn.discharge_mw[3] == pytest.approx(0.0)  # ...but not after £25/MWh of wear
+    assert worn.discharge_mw[1] > 0
+
+
+def test_a_negative_wear_cost_is_rejected(params):
+    with pytest.raises(ValueError, match="wear_cost_gbp_per_mwh"):
+        solve_dispatch([10.0, 100.0], None, 0.0, params, wear_cost_gbp_per_mwh=-1.0)

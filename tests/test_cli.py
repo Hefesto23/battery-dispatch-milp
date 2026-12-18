@@ -218,6 +218,7 @@ def test_defaults_point_at_the_files_in_data_and_results():
     assert args.prices == Path("data/attachment_2.xlsx")
     assert args.output == Path("results")
     assert args.lookahead_hours == 24
+    assert args.wear_cost == 0.0
 
 
 def test_python_dash_m_works():
@@ -230,3 +231,48 @@ def test_python_dash_m_works():
     )
     assert done.returncode == 0
     assert "--lookahead-hours" in done.stdout
+
+
+# --- Wear cost ------------------------------------------------------------------------------
+
+
+def test_wear_cost_defaults_to_ignoring_wear(prices):
+    """The default run must be the plain profit-maximising one, as before the option existed."""
+    battery, economics = BatteryParams.from_excel(PARAMS), EconomicParams.from_excel(PARAMS)
+    default = run(prices, battery, economics)
+    explicit = run(prices, battery, economics, wear_cost_gbp_per_mwh=0.0)
+    assert default.wear_cost_gbp_per_mwh == 0.0
+    assert default.plan.profit_gbp == pytest.approx(explicit.plan.profit_gbp)
+
+
+def test_wear_cost_reaches_the_optimiser(prices):
+    """Wear below every margin changes nothing; wear above every margin stops all trading."""
+    battery, economics = BatteryParams.from_excel(PARAMS), EconomicParams.from_excel(PARAMS)
+    free = run(prices, battery, economics)
+    # These synthetic prices (19 to 81) leave a margin of about £50 per MWh out of the storage,
+    # so £25 of wear is worth paying and £10,000 is not.
+    modest = run(prices, battery, economics, wear_cost_gbp_per_mwh=25.0)
+    huge = run(prices, battery, economics, wear_cost_gbp_per_mwh=10_000.0)
+
+    assert modest.plan.profit_gbp == pytest.approx(free.plan.profit_gbp)
+    assert modest.validation.ok
+    assert huge.plan.discharge_mw.sum() == pytest.approx(0.0)
+    assert huge.summary.cycles_per_year == pytest.approx(0.0)
+
+
+def test_main_records_the_wear_cost_in_the_summary(prices_file, tmp_path, capsys):
+    """--wear-cost is passed on, shown in the report and written to summary.json."""
+    out = tmp_path / "out"
+    args = ["--params", str(PARAMS), "--prices", str(prices_file), "--output", str(out)]
+    assert main([*args, "--wear-cost", "25"]) == 0
+    assert "wear cost £25/MWh" in capsys.readouterr().out
+    summary = json.loads((out / "summary.json").read_text(encoding="utf-8"))
+    assert summary["wear_cost_gbp_per_mwh"] == pytest.approx(25.0)
+
+
+@pytest.mark.parametrize("bad", ["-1", "nan", "inf"])
+def test_an_invalid_wear_cost_gives_a_message_not_a_traceback(prices_file, tmp_path, caplog, bad):
+    """Negative or non-finite wear is reported as an error with exit code 1."""
+    args = ["--params", str(PARAMS), "--prices", str(prices_file), "--output", str(tmp_path)]
+    assert main([*args, f"--wear-cost={bad}"]) == 1
+    assert "wear_cost_gbp_per_mwh" in caplog.text

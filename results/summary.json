@@ -3,6 +3,7 @@
   "period_end": "2020-12-31",
   "days": 1096,
   "lookahead_hours": 24,
+  "wear_cost_gbp_per_mwh": 0.0,
   "total_revenue_gbp": 210880.54035027802,
   "revenue_per_year_gbp": 70293.51345009268,
   "net_profit_per_year_gbp": 65293.51345009267,

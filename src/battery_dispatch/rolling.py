@@ -33,6 +33,7 @@ def run_rolling(
     soc_start_mwh: float = 0.0,
     decision_steps: int = STEPS_PER_DAY,
     lookahead_steps: int = STEPS_PER_DAY,
+    wear_cost_gbp_per_mwh: float = 0.0,
 ) -> Dispatch:
     """Dispatch the battery over the whole price history, one window at a time.
 
@@ -45,6 +46,8 @@ def run_rolling(
             window starts on the hour, which Market 2 needs.
         lookahead_steps: Extra half-hours the optimiser can see beyond the decided ones.
             Zero means each day is planned blind to the next.
+        wear_cost_gbp_per_mwh: Cost per MWh taken out of the storage, passed to every window
+            (see ``solve_dispatch``). Zero ignores wear.
 
     Returns:
         One ``Dispatch`` for the full history. Its ``profit_gbp`` is the profit actually
@@ -64,6 +67,7 @@ def run_rolling(
             None if p2 is None else p2[start // 2 : end // 2],
             soc_mwh,
             params,
+            wear_cost_gbp_per_mwh=wear_cost_gbp_per_mwh,
         )
         kept.append((window, steps))
         soc_mwh = float(window.soc_mwh[steps - 1])  # energy left when the next window starts

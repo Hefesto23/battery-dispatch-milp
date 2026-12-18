@@ -78,3 +78,36 @@ def test_rejects_bad_arguments(params):
         run_rolling(prices, None, params, decision_steps=47)
     with pytest.raises(ValueError, match="lookahead_steps"):
         run_rolling(prices, None, params, lookahead_steps=-2)
+
+
+# --- Wear cost ----------------------------------------------------------------------------
+
+
+def test_wear_cost_reaches_every_window(params):
+    """A wear cost above any margin stops all discharging, in every day and not just the first."""
+    rng = np.random.default_rng(3)
+    m1, m2 = rng.normal(60, 40, 144), rng.normal(60, 40, 72)  # three days
+    free = run_rolling(m1, m2, params)
+    assert free.discharge_mw.sum() > 0
+    # Prices this wide never beat a wear of £10,000 per MWh, so nothing is ever discharged.
+    worn = run_rolling(m1, m2, params, wear_cost_gbp_per_mwh=10_000.0)
+    assert worn.discharge_mw.sum() == pytest.approx(0.0)
+    # What is left is the market paying the battery to take energy in the negative-price
+    # half-hours (these prices include some), so the profit is positive but small.
+    assert 0 <= worn.profit_gbp < 0.1 * free.profit_gbp
+
+
+def test_wear_cost_means_fewer_cycles_and_profit_stays_market_money(params):
+    """Wear steers the plan (less energy through the battery); profit is still market money."""
+    rng = np.random.default_rng(4)
+    m1, m2 = rng.normal(60, 40, 144), rng.normal(60, 40, 72)
+    free = run_rolling(m1, m2, params)
+    worn = run_rolling(m1, m2, params, wear_cost_gbp_per_mwh=25.0)
+    assert worn.discharge_mw.sum() < free.discharge_mw.sum()
+    # Giving up trades costs market money. Rolling windows are not a global optimum, so this
+    # is not guaranteed in general, but it holds for these prices.
+    assert worn.profit_gbp <= free.profit_gbp + 1e-6
+    # The reported profit is what the kept decisions earn on the market, with no wear in it.
+    earned = 0.5 * np.sum(m1 * (worn.discharge_m1_mw - worn.charge_m1_mw))
+    earned += 0.5 * np.sum(np.repeat(m2, 2) * (worn.discharge_m2_mw - worn.charge_m2_mw))
+    assert worn.profit_gbp == pytest.approx(earned)

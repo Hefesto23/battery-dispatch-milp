@@ -4,6 +4,7 @@ Usage::
 
     battery-dispatch                                  # all the data, results/ folder
     battery-dispatch --start 2019-01-01 --end 2019-12-31
+    battery-dispatch --wear-cost 25 --output results/wear25
     python -m battery_dispatch --help
 
 The pipeline is: load prices -> pick the period -> rolling-horizon optimisation ->
@@ -48,6 +49,7 @@ class RunResult:
     validation: ValidationReport
     summary: EconomicSummary
     lookahead_hours: int
+    wear_cost_gbp_per_mwh: float = 0.0
 
 
 def run(
@@ -58,10 +60,13 @@ def run(
     start: pd.Timestamp | None = None,
     end: pd.Timestamp | None = None,
     lookahead_hours: int = DEFAULT_LOOKAHEAD_HOURS,
+    wear_cost_gbp_per_mwh: float = 0.0,
 ) -> RunResult:
     """Optimise, validate and summarise. This is the whole model, without any file handling."""
     if lookahead_hours < 0:
         raise ValueError(f"lookahead_hours must be >= 0, got {lookahead_hours}")
+    if not (math.isfinite(wear_cost_gbp_per_mwh) and wear_cost_gbp_per_mwh >= 0):
+        raise ValueError(f"wear_cost_gbp_per_mwh must be >= 0, got {wear_cost_gbp_per_mwh}")
     period = select_period(prices, start, end)
 
     # The model takes plain arrays: Market 2 has one price per hour, Market 1 one per half-hour.
@@ -70,17 +75,19 @@ def run(
     years = period.index.year.to_numpy()
 
     logger.info(
-        "Optimising %d days (%s to %s), %d h of lookahead",
+        "Optimising %d days (%s to %s), %d h of lookahead, wear cost £%g/MWh",
         len(period) // STEPS_PER_DAY,
         period.index[0].date(),
         period.index[-1].date(),
         lookahead_hours,
+        wear_cost_gbp_per_mwh,
     )
     plan = run_rolling(
         prices_m1,
         prices_m2,
         battery,
         lookahead_steps=2 * lookahead_hours,
+        wear_cost_gbp_per_mwh=wear_cost_gbp_per_mwh,
     )
 
     # A second, independent implementation of the rules. A broken plan stops the run here.
@@ -88,7 +95,7 @@ def run(
     validation.raise_if_invalid()
 
     summary = summarise(plan, prices_m1, prices_m2, years, battery, economics)
-    return RunResult(period, plan, validation, summary, lookahead_hours)
+    return RunResult(period, plan, validation, summary, lookahead_hours, wear_cost_gbp_per_mwh)
 
 
 def select_period(
@@ -179,6 +186,7 @@ def _summary_dict(result: RunResult) -> dict[str, object]:
         "period_end": str(result.prices.index[-1].date()),
         "days": len(result.prices) // STEPS_PER_DAY,
         "lookahead_hours": result.lookahead_hours,
+        "wear_cost_gbp_per_mwh": result.wear_cost_gbp_per_mwh,
         "total_revenue_gbp": sum(y.revenue_gbp for y in s.years),
         "revenue_per_year_gbp": s.revenue_per_year_gbp,
         "net_profit_per_year_gbp": s.net_profit_per_year_gbp,
@@ -203,7 +211,8 @@ def format_report(result: RunResult) -> str:
     payback = "never" if math.isinf(s.payback_years) else f"{s.payback_years:.1f} years"
     lines = [
         f"Period: {result.prices.index[0].date()} to {result.prices.index[-1].date()} "
-        f"({len(result.prices) // STEPS_PER_DAY} days, {result.lookahead_hours} h lookahead)",
+        f"({len(result.prices) // STEPS_PER_DAY} days, {result.lookahead_hours} h lookahead, "
+        f"wear cost £{result.wear_cost_gbp_per_mwh:g}/MWh)",
         "",
         f"{'year':>6} {'revenue':>12} {'fixed cost':>12} {'net profit':>12} {'cycles':>8}",
     ]
@@ -274,6 +283,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="hours of future prices the optimiser sees beyond each day (default: %(default)s)",
     )
     parser.add_argument(
+        "--wear-cost",
+        type=float,
+        default=0.0,
+        metavar="GBP_PER_MWH",
+        help=(
+            "cost per MWh taken out of the storage, charged in the optimisation so that only "
+            "trades worth the wear are made; capex / (cycle limit * capacity) is 25 with the "
+            "workbook values (default: %(default)s, wear ignored)"
+        ),
+    )
+    parser.add_argument(
         "--output",
         type=Path,
         default=DEFAULT_OUTPUT,
@@ -298,6 +318,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             start=args.start,
             end=args.end,
             lookahead_hours=args.lookahead_hours,
+            wear_cost_gbp_per_mwh=args.wear_cost,
         )
         paths = write_results(result, args.output)
     except (FileNotFoundError, ValueError) as error:

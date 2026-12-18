@@ -24,8 +24,8 @@ Python 3.12 or newer, on macOS, Linux or Windows (from [python.org](https://www.
 the system one is older).
 
 ```bash
-git clone <repository-url>
-cd battery-dispatch
+git clone https://github.com/Hefesto23/battery-dispatch-milp.git
+cd battery-dispatch-milp
 python3 -m venv .venv              # Windows: py -m venv .venv
 source .venv/bin/activate          # Windows: .venv\Scripts\activate
 pip install -e ".[dev]"
